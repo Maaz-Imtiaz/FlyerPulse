@@ -70,10 +70,25 @@ No publication PDF is downloaded or archived.
 
 | Mode | Command | Behavior |
 |---|---|---|
-| Full (default in cron) | `python run_ci.py --full` | All listing pages, all active catalogs, all page images |
+| Full | `python run_ci.py --full` | All active catalogs and page images; listing pages capped by `MAX_LISTING_PAGES` |
+| Complete | `python run_ci.py --full --max-listing-pages 0` | No listing-page cap; complete crawl of all discovered active pages |
 | Quick | `python run_ci.py` | First listing page, 3 catalogs, 5 page images per catalog |
 
-Manual runs can choose `full` or `quick` from the Actions input. Full runs may take hours; the workflow timeout is 360 minutes.
+`--max-listing-pages 0` disables the listing-page cap. Catalog and image caps are already disabled by `--full`.
+
+Manual runs can choose `full` or `quick` from the Actions input. The workflow timeout is 360 minutes.
+
+### Parallelism
+
+Sites run in parallel, and page images are fetched/OCRed in parallel:
+
+| Flag | Env | Default | Meaning |
+|---|---|---:|---|
+| `--site-workers` | `SITE_WORKERS` | 6 | Sites scraped at the same time |
+| `--workers` | `OCR_WORKERS` | 4 | OCR worker processes |
+| `--fetch-workers` | `FETCH_WORKERS` | 8 | Image fetch threads per site |
+
+Duplicate image URLs are skipped globally, and OCR results are cached by URL and image hash.
 
 ## Exact output columns
 
@@ -101,9 +116,15 @@ python run_ci.py --no-email --max-catalogs 1 --max-pages 2
 
 # Full active extraction (can take a long time)
 python run_ci.py --full --no-email --max-listing-pages 5
+
+# Complete crawl — no listing-page cap, more OCR workers
+python run_ci.py --full --no-email --max-listing-pages 0 --workers 8 --site-workers 6
+
+# Quick parallel test
+python run_ci.py --no-email --max-catalogs 1 --max-pages 2 --workers 2 --site-workers 2
 ```
 
-Both write the same Excel format without sending email.
+All write the same Excel format without sending email.
 
 ## Legacy pipeline
 

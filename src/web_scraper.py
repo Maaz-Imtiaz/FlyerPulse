@@ -13,7 +13,9 @@ import hashlib
 import io
 import json
 import re
+import threading
 import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -88,6 +90,54 @@ def _end_date_from_month_first(month_token: str, day: int, year: Optional[str], 
         return None
 
 
+def _ocr_lines_from_image(image_bytes: bytes, engine: RapidOCR) -> List[Dict[str, Any]]:
+    """Shared OCR implementation used by both inline and worker-process OCR."""
+    im = Image.open(io.BytesIO(image_bytes))
+    if im.mode in {"P", "LA"} or im.info.get("transparency") is not None:
+        im = im.convert("RGBA")
+    else:
+        im = im.convert("RGB")
+    if im.width > 1800:
+        ratio = 1800 / im.width
+        im = im.resize((1800, int(im.height * ratio)), Image.Resampling.LANCZOS)
+
+    result, _ = engine(np.array(im))
+    lines: List[Dict[str, Any]] = []
+    for item in result or []:
+        if isinstance(item, dict):
+            text = _clean_text(item.get("text"))
+            box = item.get("box") or [[0, 0], [0, 0]]
+            score = item.get("score", 1.0)
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            text = _clean_text(item[1])
+            box = item[0] if item[0] is not None else [[0, 0], [0, 0]]
+            score = item[2] if len(item) > 2 else 1.0
+        else:
+            continue
+        if not text:
+            continue
+        try:
+            y = float(box[0][1])
+            x = float(box[0][0])
+        except Exception:
+            y, x = 0.0, 0.0
+        lines.append({"text": text, "x": x, "y": y, "score": float(score)})
+
+    lines.sort(key=lambda d: (round(d["y"], 1), d["x"]))
+    return lines
+
+
+_OCR_ENGINE: Optional[RapidOCR] = None
+
+
+def _ocr_worker(image_bytes: bytes) -> List[Dict[str, Any]]:
+    """Top-level worker so ProcessPoolExecutor can pickle it on Windows."""
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        _OCR_ENGINE = RapidOCR()
+    return _ocr_lines_from_image(image_bytes, _OCR_ENGINE)
+
+
 class WebScraper:
     def __init__(
         self,
@@ -97,14 +147,22 @@ class WebScraper:
         max_listing_pages: int = 1,
         cache_path: Path = CI_CACHE_PATH,
         use_cache: bool = True,
+        ocr_workers: int = 4,
+        fetch_workers: int = 8,
     ):
         self.timeout = timeout
+        self.ocr_workers = max(1, ocr_workers)
+        self.fetch_workers = max(1, fetch_workers)
+        self._lock = threading.RLock()
+        self._ocr_pool: Optional[ProcessPoolExecutor] = None
         # A value of 0 means unlimited (full mode).
         self.max_catalogs = max_catalogs
         self.max_pages_per_catalog = max_pages_per_catalog
-        self.max_listing_pages = max(1, max_listing_pages)
+        # 0 means no listing-page limit (complete crawl).
+        self.max_listing_pages = max(0, max_listing_pages)
         self.cache_path = Path(cache_path)
         self.cache: Dict[str, List[Dict[str, Any]]] = {}
+        self.seen_image_urls: set = set()
         self._cache_new_count = 0
         if use_cache and self.cache_path.exists():
             try:
@@ -127,12 +185,26 @@ class WebScraper:
             self._ocr = RapidOCR()
         return self._ocr
 
+    @property
+    def ocr_pool(self) -> ProcessPoolExecutor:
+        with self._lock:
+            if self._ocr_pool is None:
+                self._ocr_pool = ProcessPoolExecutor(max_workers=self.ocr_workers)
+            return self._ocr_pool
+
+    def close(self) -> None:
+        with self._lock:
+            if self._ocr_pool is not None:
+                self._ocr_pool.shutdown(wait=True, cancel_futures=False)
+                self._ocr_pool = None
+
     def save_cache(self) -> None:
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(
-                json.dumps(self.cache, ensure_ascii=False), encoding="utf-8"
-            )
+            with self._lock:
+                self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+                self.cache_path.write_text(
+                    json.dumps(self.cache, ensure_ascii=False), encoding="utf-8"
+                )
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] Could not save OCR cache: {exc}", flush=True)
 
@@ -293,49 +365,28 @@ class WebScraper:
     # ------------------------------------------------------------------
     # OCR and parsing
     # ------------------------------------------------------------------
+    @staticmethod
+    def _url_cache_key(url: str) -> str:
+        return "url:" + hashlib.sha1(url.encode("utf-8")).hexdigest()
+
     def ocr_image(self, image_bytes: bytes) -> List[Dict[str, Any]]:
         """OCR an image, reusing cached results for identical image bytes."""
         key = hashlib.sha256(image_bytes).hexdigest()
-        cached = self.cache.get(key)
+        with self._lock:
+            cached = self.cache.get(key)
         if cached is not None:
             return cached
         lines = self._ocr_image_uncached(image_bytes)
-        self.cache[key] = lines
-        self._cache_new_count += 1
-        if self._cache_new_count % 25 == 0:
+        with self._lock:
+            self.cache[key] = lines
+            self._cache_new_count += 1
+            should_save = self._cache_new_count % 25 == 0
+        if should_save:
             self.save_cache()
         return lines
 
     def _ocr_image_uncached(self, image_bytes: bytes) -> List[Dict[str, Any]]:
-        im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        if im.width > 1800:
-            ratio = 1800 / im.width
-            im = im.resize((1800, int(im.height * ratio)), Image.Resampling.LANCZOS)
-
-        result, _ = self.ocr(np.array(im))
-        lines: List[Dict[str, Any]] = []
-        for item in result or []:
-            if isinstance(item, dict):
-                text = _clean_text(item.get("text"))
-                box = item.get("box") or [[0, 0], [0, 0]]
-                score = item.get("score", 1.0)
-            elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                text = _clean_text(item[1])
-                box = item[0] if item[0] is not None else [[0, 0], [0, 0]]
-                score = item[2] if len(item) > 2 else 1.0
-            else:
-                continue
-            if not text:
-                continue
-            try:
-                y = float(box[0][1])
-                x = float(box[0][0])
-            except Exception:
-                y, x = 0.0, 0.0
-            lines.append({"text": text, "x": x, "y": y, "score": float(score)})
-
-        lines.sort(key=lambda d: (round(d["y"], 1), d["x"]))
-        return lines
+        return _ocr_lines_from_image(image_bytes, self.ocr)
 
     @staticmethod
     def parse_price(text: str) -> Optional[float]:
@@ -528,12 +579,116 @@ class WebScraper:
     # ------------------------------------------------------------------
     # Orchestration
     # ------------------------------------------------------------------
+    def _process_images(
+        self,
+        image_urls: List[str],
+        site: Dict[str, Any],
+        catalog_url: str,
+        page_method: str,
+        today: dt.date,
+        records: List[Dict[str, Any]],
+        stats: Dict[str, Any],
+        site_name: str,
+    ) -> None:
+        """Dedupe, cache-check, fetch and OCR page images in parallel."""
+        pending: List[Tuple[int, str, str]] = []
+
+        for page_no, image_url in enumerate(image_urls, start=1):
+            with self._lock:
+                if image_url in self.seen_image_urls:
+                    stats["duplicate_images"] += 1
+                    continue
+                self.seen_image_urls.add(image_url)
+            url_key = self._url_cache_key(image_url)
+            with self._lock:
+                cached_lines = self.cache.get(url_key)
+            if cached_lines is not None:
+                stats["cached_images"] += 1
+                stats["images"] += 1
+                records.extend(self.records_from_ocr(
+                    cached_lines, site, catalog_url, image_url, page_method, page_no, today
+                ))
+                continue
+            pending.append((page_no, image_url, url_key))
+
+        if not pending:
+            return
+
+        fetched: Dict[str, bytes] = {}
+        fetch_pool = ThreadPoolExecutor(max_workers=self.fetch_workers)
+        try:
+            fetch_futures = {
+                fetch_pool.submit(self.fetch_bytes, image_url): image_url
+                for _, image_url, _ in pending
+            }
+            for future in as_completed(fetch_futures):
+                image_url = fetch_futures[future]
+                try:
+                    fetched[image_url] = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    stats["errors"].append(f"image {image_url}: {exc}")
+        except KeyboardInterrupt:
+            fetch_pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        finally:
+            fetch_pool.shutdown(wait=False, cancel_futures=True)
+
+        ocr_items = [item for item in pending if item[1] in fetched]
+        results: Dict[str, List[Dict[str, Any]]] = {}
+        if ocr_items:
+            ocr_futures = {}
+            for item in ocr_items:
+                _, image_url, _ = item
+                future = self.ocr_pool.submit(_ocr_worker, fetched[image_url])
+                ocr_futures[future] = item
+            try:
+                for future in as_completed(ocr_futures):
+                    page_no, image_url, url_key = ocr_futures[future]
+                    try:
+                        lines = future.result()
+                        results[image_url] = lines
+                        with self._lock:
+                            content_key = hashlib.sha256(fetched[image_url]).hexdigest()
+                            self.cache[content_key] = lines
+                            self.cache[url_key] = lines
+                            self._cache_new_count += 1
+                            should_save = self._cache_new_count % 25 == 0
+                        if should_save:
+                            self.save_cache()
+                    except Exception as exc:  # noqa: BLE001
+                        stats["errors"].append(f"ocr {image_url}: {exc}")
+            except KeyboardInterrupt:
+                for future in ocr_futures:
+                    future.cancel()
+                raise
+
+        for page_no, image_url, _ in ocr_items:
+            if image_url not in results:
+                continue
+            records.extend(self.records_from_ocr(
+                results[image_url], site, catalog_url, image_url, page_method, page_no, today
+            ))
+            stats["images"] += 1
+            if stats["images"] % 100 == 0:
+                print(
+                    f"[{site_name}] progress: {stats['images']} image(s), "
+                    f"{stats['records']} record(s), "
+                    f"{stats['cached_images']} cached, "
+                    f"{stats['duplicate_images']} duplicate skipped",
+                    flush=True,
+                )
+        time.sleep(0.05)
+
     def scrape_site(self, site: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        site_name = site.get("name") or site.get("site_id") or "site"
         stats: Dict[str, Any] = {
-            "site": site.get("name"),
+            "site": site_name,
+            "status": "OK",
             "listing_pages": 0,
             "catalogs": 0,
             "images": 0,
+            "cached_images": 0,
+            "duplicate_images": 0,
             "records": 0,
             "method": "",
             "errors": [],
@@ -541,13 +696,18 @@ class WebScraper:
         records: List[Dict[str, Any]] = []
         today = dt.date.today()
         fetched_pages: Dict[str, Tuple[str, str]] = {}
+        interrupted = False
+
+        print(f"[{site_name}] start: {site.get('url')}", flush=True)
 
         try:
             pending = [site["url"]]
             visited = set()
             catalog_links: List[str] = []
 
-            while pending and len(visited) < self.max_listing_pages:
+            while pending and (
+                self.max_listing_pages == 0 or len(visited) < self.max_listing_pages
+            ):
                 page_url = pending.pop(0)
                 if page_url in visited:
                     continue
@@ -557,9 +717,13 @@ class WebScraper:
                 if not stats["method"]:
                     stats["method"] = page_method
                 stats["listing_pages"] += 1
+                print(
+                    f"[{site_name}] listing page {stats['listing_pages']}: {page_url}",
+                    flush=True,
+                )
 
                 catalog_links.extend(self.discover_catalog_links(page_html, page_url, limit=0))
-                if self.max_listing_pages > 1:
+                if self.max_listing_pages == 0 or self.max_listing_pages > 1:
                     for next_url in self.discover_pagination_links(page_html, page_url):
                         if next_url not in visited and next_url not in pending:
                             pending.append(next_url)
@@ -568,8 +732,10 @@ class WebScraper:
             if not catalog_links:
                 catalog_links = [site["url"]]
             catalog_links = self._cap(catalog_links, self.max_catalogs)
+            total_catalogs = len(catalog_links)
+            print(f"[{site_name}] catalogs found: {total_catalogs}", flush=True)
 
-            for catalog_url in catalog_links:
+            for catalog_index, catalog_url in enumerate(catalog_links, start=1):
                 try:
                     if catalog_url in fetched_pages:
                         page_html, page_method = fetched_pages[catalog_url]
@@ -579,23 +745,37 @@ class WebScraper:
 
                     image_urls = self.extract_image_urls(page_html, catalog_url)
                     stats["catalogs"] += 1
-                    for page_no, image_url in enumerate(image_urls, start=1):
-                        try:
-                            image_bytes = self.fetch_bytes(image_url)
-                            lines = self.ocr_image(image_bytes)
-                            page_records = self.records_from_ocr(
-                                lines, site, catalog_url, image_url, page_method, page_no, today
-                            )
-                            records.extend(page_records)
-                            stats["images"] += 1
-                        except Exception as exc:  # noqa: BLE001
-                            stats["errors"].append(f"image {image_url}: {exc}")
-                        time.sleep(0.15)
+                    print(
+                        f"[{site_name}] catalog {catalog_index}/{total_catalogs}: "
+                        f"{len(image_urls)} image(s)",
+                        flush=True,
+                    )
+                    self._process_images(
+                        image_urls, site, catalog_url, page_method, today,
+                        records, stats, site_name,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     stats["errors"].append(f"catalog {catalog_url}: {exc}")
+        except KeyboardInterrupt:
+            interrupted = True
+            stats["errors"].append("interrupted by user")
+            print(f"[{site_name}] interrupted; keeping partial results", flush=True)
         except Exception as exc:  # noqa: BLE001
             stats["errors"].append(f"site: {exc}")
+        finally:
+            stats["records"] = len(records)
+            if interrupted:
+                stats["status"] = "INTERRUPTED"
+            elif stats["errors"]:
+                stats["status"] = "DEGRADED"
+            self.save_cache()
+            print(
+                f"[{site_name}] done: status={stats['status']}, "
+                f"records={stats['records']}, images={stats['images']}, "
+                f"cached={stats['cached_images']}, "
+                f"duplicates={stats['duplicate_images']}, "
+                f"errors={len(stats['errors'])}",
+                flush=True,
+            )
 
-        stats["records"] = len(records)
-        self.save_cache()
         return records, stats

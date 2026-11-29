@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import pandas as pd
 from openpyxl import load_workbook
@@ -31,7 +31,7 @@ class CIExcelExporter:
         stats: List[Dict[str, Any]],
         output_path: Path,
         session_label: str,
-    ) -> Path:
+    ) -> Tuple[Path, int]:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -47,18 +47,22 @@ class CIExcelExporter:
                 "Run Session": session_label,
                 "Total Records": len(df),
                 "Site": item.get("site", ""),
+                "Status": item.get("status", "OK"),
                 "Method": item.get("method", ""),
                 "Listing Pages": item.get("listing_pages", 0),
                 "Catalogs": item.get("catalogs", 0),
                 "Images OCR'd": item.get("images", 0),
+                "Cached Images": item.get("cached_images", 0),
+                "Duplicate Skipped": item.get("duplicate_images", 0),
                 "Records": item.get("records", 0),
                 "Errors": " | ".join(str(e) for e in item.get("errors", []))[:800],
             })
         log_df = pd.DataFrame(
             log_rows,
             columns=[
-                "Run Session", "Total Records", "Site", "Method",
-                "Listing Pages", "Catalogs", "Images OCR'd", "Records", "Errors",
+                "Run Session", "Total Records", "Site", "Status", "Method",
+                "Listing Pages", "Catalogs", "Images OCR'd", "Cached Images",
+                "Duplicate Skipped", "Records", "Errors",
             ],
         )
 
@@ -66,8 +70,16 @@ class CIExcelExporter:
             df.to_excel(writer, sheet_name="Master Catalog", index=False)
             log_df.to_excel(writer, sheet_name="Run Log", index=False)
 
-        self._style(output_path)
-        return output_path
+        try:
+            self._style(output_path)
+        except KeyboardInterrupt:
+            print(
+                "[warn] Styling interrupted; workbook was already written successfully.",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] Styling skipped but workbook is valid: {exc}", flush=True)
+        return output_path, len(df)
 
     def _style(self, path: Path) -> None:
         wb = load_workbook(path)
