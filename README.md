@@ -58,12 +58,22 @@ Add these under **Settings → Secrets and variables → Actions**:
 1. Scheduler triggers the workflow at 06:00 / 18:00 GST.
 2. Runner installs Python dependencies and Playwright Chromium.
 3. `run_ci.py` loads the 6 URLs from `config/website_links.json`.
-4. `src/web_scraper.py` discovers catalog/offer pages and OCRs their online page images in memory.
+4. `src/web_scraper.py` follows listing pagination, discovers all active catalog/offer pages, and OCRs every online page image in memory.
 5. Expired records are eliminated. Records with no expiry are kept and marked.
-6. `src/excel_exporter_ci.py` writes a fresh workbook.
-7. The workbook is uploaded as an artifact and emailed via `src/notifier.py`.
+6. OCR results are cached in `data/cache/ocr_cache.json` so a rerun does not repeat expensive work.
+7. `src/excel_exporter_ci.py` writes a fresh workbook.
+8. The workbook is uploaded as an artifact and emailed via `src/notifier.py`.
 
 No publication PDF is downloaded or archived.
+
+### Modes
+
+| Mode | Command | Behavior |
+|---|---|---|
+| Full (default in cron) | `python run_ci.py --full` | All listing pages, all active catalogs, all page images |
+| Quick | `python run_ci.py` | First listing page, 3 catalogs, 5 page images per catalog |
+
+Manual runs can choose `full` or `quick` from the Actions input. Full runs may take hours; the workflow timeout is 360 minutes.
 
 ## Exact output columns
 
@@ -86,10 +96,14 @@ Missing expiry text: `No expiry available for this product`
 ## Local dry run
 
 ```powershell
+# Quick test
 python run_ci.py --no-email --max-catalogs 1 --max-pages 2
+
+# Full active extraction (can take a long time)
+python run_ci.py --full --no-email --max-listing-pages 5
 ```
 
-This writes the same Excel format without sending email.
+Both write the same Excel format without sending email.
 
 ## Legacy pipeline
 

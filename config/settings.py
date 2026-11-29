@@ -61,6 +61,8 @@ SMTP_PORT = 587
 
 WEBSITE_LINKS_PATH = CONFIG_DIR / "website_links.json"
 CI_OUTPUT_DIR = PROCESSED_DIR
+CI_CACHE_PATH = DATA_DIR / "cache" / "ocr_cache.json"
+DEFAULT_MAX_LISTING_PAGES = 100
 
 # Ensure required directories exist
 for folder in [RAW_PDF_DIR, ARCHIVE_DIR, PROCESSED_DIR, CONFIG_DIR]:

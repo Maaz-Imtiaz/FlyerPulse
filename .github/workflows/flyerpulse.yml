@@ -5,6 +5,15 @@ on:
   schedule:
     - cron: '0 2,14 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Extraction mode'
+        required: false
+        default: full
+        type: choice
+        options:
+          - full
+          - quick
 
 concurrency:
   group: flyerpulse-scheduled
@@ -16,11 +25,12 @@ permissions:
 jobs:
   extract-and-email:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 360
     env:
       SMTP_USER: ${{ secrets.SMTP_USER }}
       SMTP_PASS: ${{ secrets.SMTP_PASS }}
       MAIL_TO: ${{ secrets.MAIL_TO }}
+      MAX_LISTING_PAGES: '100'
       MAX_CATALOGS: '3'
       MAX_PAGES_PER_CATALOG: '5'
     steps:
@@ -42,7 +52,12 @@ jobs:
         run: python -m playwright install --with-deps chromium
 
       - name: Run extraction, generate Excel, and email it
-        run: python run_ci.py
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.mode }}" = "quick" ]; then
+            python run_ci.py
+          else
+            python run_ci.py --full
+          fi
 
       - name: Upload Excel artifact
         if: always()

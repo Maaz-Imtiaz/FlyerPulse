@@ -9,6 +9,7 @@ local RapidOCR to extract product rows. No PDF is downloaded or archived.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import json
 import re
@@ -24,9 +25,11 @@ from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 
 from config.settings import (
+    CI_CACHE_PATH,
     CI_EXCEL_COLUMNS,
     DEFAULT_CURRENCY,
     DEFAULT_EMIRATE,
+    DEFAULT_MAX_LISTING_PAGES,
     DEFAULT_PAGE,
     NO_EXPIRY_TEXT,
     WEBSITE_LINKS_PATH,
@@ -86,10 +89,28 @@ def _end_date_from_month_first(month_token: str, day: int, year: Optional[str], 
 
 
 class WebScraper:
-    def __init__(self, timeout: int = 30, max_catalogs: int = 3, max_pages_per_catalog: int = 5):
+    def __init__(
+        self,
+        timeout: int = 30,
+        max_catalogs: int = 3,
+        max_pages_per_catalog: int = 5,
+        max_listing_pages: int = 1,
+        cache_path: Path = CI_CACHE_PATH,
+        use_cache: bool = True,
+    ):
         self.timeout = timeout
+        # A value of 0 means unlimited (full mode).
         self.max_catalogs = max_catalogs
         self.max_pages_per_catalog = max_pages_per_catalog
+        self.max_listing_pages = max(1, max_listing_pages)
+        self.cache_path = Path(cache_path)
+        self.cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._cache_new_count = 0
+        if use_cache and self.cache_path.exists():
+            try:
+                self.cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            except Exception:
+                self.cache = {}
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": (
@@ -105,6 +126,31 @@ class WebScraper:
         if self._ocr is None:
             self._ocr = RapidOCR()
         return self._ocr
+
+    def save_cache(self) -> None:
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_path.write_text(
+                json.dumps(self.cache, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] Could not save OCR cache: {exc}", flush=True)
+
+    @staticmethod
+    def _dedupe_urls(urls: Iterable[str]) -> List[str]:
+        seen = set()
+        ordered = []
+        for url in urls:
+            key = url.split("#", 1)[0]
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(key)
+        return ordered
+
+    @staticmethod
+    def _cap(items: List[str], limit: int) -> List[str]:
+        return items if limit <= 0 else items[:limit]
 
     # ------------------------------------------------------------------
     # Fetching
@@ -148,7 +194,7 @@ class WebScraper:
     # ------------------------------------------------------------------
     # Discovery
     # ------------------------------------------------------------------
-    def discover_catalog_links(self, page_html: str, base_url: str) -> List[str]:
+    def discover_catalog_links(self, page_html: str, base_url: str, limit: Optional[int] = None) -> List[str]:
         try:
             doc = html.fromstring(page_html)
         except Exception:
@@ -166,19 +212,45 @@ class WebScraper:
             ):
                 candidates.append(urljoin(base_url, href))
 
-        seen = set()
         ordered: List[str] = []
         for url in candidates:
             parsed = urlparse(url)
             if parsed.scheme not in {"http", "https"}:
                 continue
-            key = url.split("#", 1)[0]
-            if key in seen:
-                continue
-            seen.add(key)
-            ordered.append(key)
+            ordered.append(url)
 
-        return ordered[: self.max_catalogs]
+        return self._cap(self._dedupe_urls(ordered), self.max_catalogs if limit is None else limit)
+
+    def discover_pagination_links(self, page_html: str, base_url: str) -> List[str]:
+        """Find listing-page links (page=2, /page/2, rel=next, numeric page links)."""
+        try:
+            doc = html.fromstring(page_html)
+        except Exception:
+            return []
+
+        base_host = urlparse(base_url).netloc
+        candidates: List[str] = []
+        for anchor in doc.xpath("//a[@href]"):
+            href = _clean_text(anchor.get("href"))
+            if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                continue
+            full = urljoin(base_url, href)
+            if urlparse(full).netloc != base_host:
+                continue
+            text = _clean_text(anchor.text_content()).lower()
+            rel = _clean_text(anchor.get("rel")).lower()
+            href_lower = full.lower()
+            if (
+                "next" in rel
+                or text in {"next", "»", "›"}
+                or "next page" in text
+                or re.search(r"(?:[?&](?:page|p|pg)=\d+)", href_lower)
+                or re.search(r"/page/\d+", href_lower)
+                or re.fullmatch(r"\d{1,3}", text)
+            ):
+                candidates.append(full)
+
+        return self._cap(self._dedupe_urls(candidates), self.max_listing_pages)
 
     def extract_image_urls(self, page_html: str, page_url: str) -> List[str]:
         try:
@@ -216,12 +288,25 @@ class WebScraper:
             seen.add(full)
             urls.append(full)
 
-        return urls[: self.max_pages_per_catalog]
+        return self._cap(urls, self.max_pages_per_catalog)
 
     # ------------------------------------------------------------------
     # OCR and parsing
     # ------------------------------------------------------------------
     def ocr_image(self, image_bytes: bytes) -> List[Dict[str, Any]]:
+        """OCR an image, reusing cached results for identical image bytes."""
+        key = hashlib.sha256(image_bytes).hexdigest()
+        cached = self.cache.get(key)
+        if cached is not None:
+            return cached
+        lines = self._ocr_image_uncached(image_bytes)
+        self.cache[key] = lines
+        self._cache_new_count += 1
+        if self._cache_new_count % 25 == 0:
+            self.save_cache()
+        return lines
+
+    def _ocr_image_uncached(self, image_bytes: bytes) -> List[Dict[str, Any]]:
         im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         if im.width > 1800:
             ratio = 1800 / im.width
@@ -446,6 +531,7 @@ class WebScraper:
     def scrape_site(self, site: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         stats: Dict[str, Any] = {
             "site": site.get("name"),
+            "listing_pages": 0,
             "catalogs": 0,
             "images": 0,
             "records": 0,
@@ -454,21 +540,43 @@ class WebScraper:
         }
         records: List[Dict[str, Any]] = []
         today = dt.date.today()
+        fetched_pages: Dict[str, Tuple[str, str]] = {}
 
         try:
-            listing_html, method = self.fetch(site["url"])
-            stats["method"] = method
-            catalog_links = self.discover_catalog_links(listing_html, site["url"])
+            pending = [site["url"]]
+            visited = set()
+            catalog_links: List[str] = []
+
+            while pending and len(visited) < self.max_listing_pages:
+                page_url = pending.pop(0)
+                if page_url in visited:
+                    continue
+                visited.add(page_url)
+                page_html, page_method = self.fetch(page_url)
+                fetched_pages[page_url] = (page_html, page_method)
+                if not stats["method"]:
+                    stats["method"] = page_method
+                stats["listing_pages"] += 1
+
+                catalog_links.extend(self.discover_catalog_links(page_html, page_url, limit=0))
+                if self.max_listing_pages > 1:
+                    for next_url in self.discover_pagination_links(page_html, page_url):
+                        if next_url not in visited and next_url not in pending:
+                            pending.append(next_url)
+
+            catalog_links = self._dedupe_urls(catalog_links)
             if not catalog_links:
                 catalog_links = [site["url"]]
+            catalog_links = self._cap(catalog_links, self.max_catalogs)
 
             for catalog_url in catalog_links:
                 try:
-                    page_html, page_method = (
-                        (listing_html, method)
-                        if catalog_url == site["url"]
-                        else self.fetch(catalog_url)
-                    )
+                    if catalog_url in fetched_pages:
+                        page_html, page_method = fetched_pages[catalog_url]
+                    else:
+                        page_html, page_method = self.fetch(catalog_url)
+                        fetched_pages[catalog_url] = (page_html, page_method)
+
                     image_urls = self.extract_image_urls(page_html, catalog_url)
                     stats["catalogs"] += 1
                     for page_no, image_url in enumerate(image_urls, start=1):
@@ -482,11 +590,12 @@ class WebScraper:
                             stats["images"] += 1
                         except Exception as exc:  # noqa: BLE001
                             stats["errors"].append(f"image {image_url}: {exc}")
-                        time.sleep(0.2)
+                        time.sleep(0.15)
                 except Exception as exc:  # noqa: BLE001
                     stats["errors"].append(f"catalog {catalog_url}: {exc}")
         except Exception as exc:  # noqa: BLE001
             stats["errors"].append(f"site: {exc}")
 
         stats["records"] = len(records)
+        self.save_cache()
         return records, stats

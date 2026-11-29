@@ -48,6 +48,7 @@ class CIExcelExporter:
                 "Total Records": len(df),
                 "Site": item.get("site", ""),
                 "Method": item.get("method", ""),
+                "Listing Pages": item.get("listing_pages", 0),
                 "Catalogs": item.get("catalogs", 0),
                 "Images OCR'd": item.get("images", 0),
                 "Records": item.get("records", 0),
@@ -57,7 +58,7 @@ class CIExcelExporter:
             log_rows,
             columns=[
                 "Run Session", "Total Records", "Site", "Method",
-                "Catalogs", "Images OCR'd", "Records", "Errors",
+                "Listing Pages", "Catalogs", "Images OCR'd", "Records", "Errors",
             ],
         )
 
