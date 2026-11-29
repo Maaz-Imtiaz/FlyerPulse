@@ -1,0 +1,60 @@
+name: FlyerPulse Scheduled Extraction
+
+# GitHub cron is UTC. 02:00 and 14:00 UTC = 06:00 and 18:00 Asia/Dubai.
+on:
+  schedule:
+    - cron: '0 2,14 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: flyerpulse-scheduled
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  extract-and-email:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      MAIL_TO: ${{ secrets.MAIL_TO }}
+      MAX_CATALOGS: '3'
+      MAX_PAGES_PER_CATALOG: '5'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        run: python -m playwright install --with-deps chromium
+
+      - name: Run extraction, generate Excel, and email it
+        run: python run_ci.py
+
+      - name: Upload Excel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flyerpulse-excel
+          path: data/processed/*.xlsx
+          if-no-files-found: warn
+
+      - name: Send failure notification
+        if: failure()
+        run: |
+          python -m src.notifier \
+            --subject "FlyerPulse run FAILED" \
+            --body "The FlyerPulse scheduled run failed. Check the logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
