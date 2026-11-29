@@ -90,6 +90,20 @@ Sites run in parallel, and page images are fetched/OCRed in parallel:
 
 Duplicate image URLs are skipped globally, and OCR results are cached by URL and image hash.
 
+A `*_PARTIAL.xlsx` checkpoint is refreshed at least every 60 seconds and after each site. In CI, a separate `if: always()` step emails the newest Excel found, so a failure or timeout still delivers whatever data was extracted.
+
+## Parallel shards
+
+CI splits catalogs across 4 matrix jobs with a stable URL hash:
+
+```bash
+python run_ci.py --full --site-shard 0 --shard-total 4
+```
+
+Every catalog belongs to exactly one shard, so there is no overlap and no missing catalog. `merge_shards.py` combines the shard workbooks into one final Excel. This cuts the slowest job from ~12h to ~3h.
+
+ONNX Runtime is capped to one BLAS/OMP thread per OCR process (`OCR_THREADS=1`), and the OCR cache is saved every 10 new images. Both changes are lossless.
+
 ## Exact output columns
 
 ```text

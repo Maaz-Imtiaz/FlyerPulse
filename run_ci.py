@@ -12,6 +12,8 @@ import argparse
 import datetime as dt
 import json
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List
@@ -47,6 +49,7 @@ def build_summary(
     lines = [
         f"{title}: {session_label}",
         f"Mode: {mode}",
+        f"Shard: {stats[0].get('shard', '1/1') if stats else '1/1'}",
         f"Run time (Asia/Dubai): {now_gst:%Y-%m-%d %H:%M:%S}",
         f"Records extracted: {len(records)}",
         f"Rows written to Excel: {rows_written}",
@@ -81,12 +84,18 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=None, help="OCR worker processes")
     parser.add_argument("--fetch-workers", type=int, default=None, help="Image fetch threads per site")
     parser.add_argument("--site-workers", type=int, default=None, help="Sites scraped in parallel")
+    parser.add_argument("--site-shard", type=int, default=0, help="Zero-based shard index")
+    parser.add_argument("--shard-total", type=int, default=1, help="Number of parallel catalog shards")
     args = parser.parse_args()
 
     now_gst = dt.datetime.now(GST)
     session_label = "Morning Run" if now_gst.hour < 12 else "Evening Run"
     mode = "Full active coverage" if args.full else "Quick sample"
     suffix = "_FULL" if args.full else ""
+    shard_total = max(1, args.shard_total)
+    shard_index = min(max(0, args.site_shard), shard_total - 1) if shard_total > 1 else 0
+    if shard_total > 1:
+        suffix += f"_SHARD{shard_index + 1}OF{shard_total}"
     output_name = f"FlyerPulse_{now_gst:%Y-%m-%d}_{now_gst:%H%M}{suffix}.xlsx"
     output_path = Path(CI_OUTPUT_DIR) / output_name
 
@@ -118,9 +127,50 @@ def main() -> None:
     site_workers = max(1, min(site_workers, len(sites) or 1))
     print(
         f"[main] parallel: sites={site_workers}, ocr_workers={ocr_workers}, "
-        f"fetch_workers={fetch_workers}",
+        f"fetch_workers={fetch_workers}, shard={shard_index + 1}/{shard_total}",
         flush=True,
     )
+
+    exporter = CIExcelExporter()
+    partial_path = output_path.with_name(output_path.stem + "_PARTIAL.xlsx")
+    checkpoint_lock = threading.RLock()
+    last_checkpoint = [0.0]
+    records_by_site: Dict[str, List[Dict[str, Any]]] = {}
+    stats_by_site: Dict[str, Dict[str, Any]] = {}
+
+    def update_site(site_name: str, site_records: List[Dict[str, Any]], site_stats: Dict[str, Any]) -> None:
+        with checkpoint_lock:
+            records_by_site[site_name] = list(site_records)
+            stats_by_site[site_name] = dict(site_stats)
+
+    def write_checkpoint(force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - last_checkpoint[0] < 60:
+            return
+        last_checkpoint[0] = now
+        with checkpoint_lock:
+            combined_records = [
+                record
+                for site_records in records_by_site.values()
+                for record in site_records
+            ]
+            combined_stats = list(stats_by_site.values())
+            if not combined_records and not combined_stats:
+                return
+            try:
+                exporter.export(
+                    combined_records, combined_stats, partial_path, session_label
+                )
+                print(
+                    f"[checkpoint] {partial_path.name}: {len(combined_records)} record(s)",
+                    flush=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[warn] Checkpoint write failed: {exc}", flush=True)
+
+    def checkpoint_callback(site_records: List[Dict[str, Any]], site_stats: Dict[str, Any]) -> None:
+        update_site(str(site_stats.get("site", "unknown")), site_records, site_stats)
+        write_checkpoint(force=False)
 
     scraper = WebScraper(
         max_catalogs=max_catalogs,
@@ -128,6 +178,9 @@ def main() -> None:
         max_listing_pages=max_listing_pages,
         ocr_workers=ocr_workers,
         fetch_workers=fetch_workers,
+        checkpoint_callback=checkpoint_callback,
+        shard_index=shard_index,
+        shard_total=shard_total,
     )
 
     all_records: List[Dict[str, Any]] = []
@@ -158,6 +211,8 @@ def main() -> None:
                 }
             all_records.extend(records)
             all_stats.append(stats)
+            update_site(str(site.get("name")), records, stats)
+            write_checkpoint(force=True)
             if stats.get("status") == "INTERRUPTED":
                 interrupted = True
     except KeyboardInterrupt:  # pragma: no cover - main-thread Ctrl+C
@@ -170,7 +225,6 @@ def main() -> None:
         scraper.save_cache()
         scraper.close()
 
-    exporter = CIExcelExporter()
     try:
         output_path, rows_written = exporter.export(
             all_records, all_stats, output_path, session_label
@@ -197,11 +251,13 @@ def main() -> None:
             "mode": effective_mode,
             "interrupted": interrupted,
             "excel": str(output_path),
+            "partial_excel": str(partial_path),
+            "shard": f"{shard_index + 1}/{shard_total}",
         }),
         flush=True,
     )
 
-    if not args.no_email:
+    if not args.no_email and os.environ.get("SKIP_EMAIL_IN_PYTHON") != "1":
         try:
             send_email(
                 subject=(

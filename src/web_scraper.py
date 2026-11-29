@@ -12,13 +12,27 @@ import datetime as dt
 import hashlib
 import io
 import json
+import os
 import re
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
+
+# ONNX Runtime defaults to one thread per core. With multiple OCR worker
+# processes this oversubscribes the CPU and slows the whole run down.
+# One BLAS/OMP thread per process is lossless and keeps OCR deterministic.
+_OCR_THREADS = os.environ.setdefault("OCR_THREADS", "1")
+for _thread_var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_thread_var, _OCR_THREADS)
 
 import numpy as np
 import requests
@@ -149,6 +163,9 @@ class WebScraper:
         use_cache: bool = True,
         ocr_workers: int = 4,
         fetch_workers: int = 8,
+        checkpoint_callback: Optional[Callable[[List[Dict[str, Any]], Dict[str, Any]], None]] = None,
+        shard_index: int = 0,
+        shard_total: int = 1,
     ):
         self.timeout = timeout
         self.ocr_workers = max(1, ocr_workers)
@@ -178,6 +195,11 @@ class WebScraper:
             "Accept-Language": "en-US,en;q=0.9",
         })
         self._ocr: Optional[RapidOCR] = None
+        self.checkpoint_callback = checkpoint_callback
+        self.shard_total = max(1, shard_total)
+        self.shard_index = (
+            min(max(0, shard_index), self.shard_total - 1) if self.shard_total > 1 else 0
+        )
 
     @property
     def ocr(self) -> RapidOCR:
@@ -207,6 +229,21 @@ class WebScraper:
                 )
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] Could not save OCR cache: {exc}", flush=True)
+
+    def _checkpoint(self, records: List[Dict[str, Any]], stats: Dict[str, Any]) -> None:
+        if self.checkpoint_callback is None:
+            return
+        try:
+            self.checkpoint_callback(records, stats)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] Checkpoint callback failed: {exc}", flush=True)
+
+    def _in_shard(self, url: str) -> bool:
+        """Stable URL-based split so parallel jobs never overlap or miss a catalog."""
+        if self.shard_total <= 1:
+            return True
+        digest = int.from_bytes(hashlib.sha256(url.encode("utf-8")).digest()[:4], "big")
+        return digest % self.shard_total == self.shard_index
 
     @staticmethod
     def _dedupe_urls(urls: Iterable[str]) -> List[str]:
@@ -652,7 +689,7 @@ class WebScraper:
                             self.cache[content_key] = lines
                             self.cache[url_key] = lines
                             self._cache_new_count += 1
-                            should_save = self._cache_new_count % 25 == 0
+                            should_save = self._cache_new_count % 10 == 0
                         if should_save:
                             self.save_cache()
                     except Exception as exc:  # noqa: BLE001
@@ -677,12 +714,15 @@ class WebScraper:
                     f"{stats['duplicate_images']} duplicate skipped",
                     flush=True,
                 )
+                if stats["images"] % 500 == 0:
+                    self._checkpoint(records, stats)
         time.sleep(0.05)
 
     def scrape_site(self, site: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         site_name = site.get("name") or site.get("site_id") or "site"
         stats: Dict[str, Any] = {
             "site": site_name,
+            "shard": f"{self.shard_index + 1}/{self.shard_total}",
             "status": "OK",
             "listing_pages": 0,
             "catalogs": 0,
@@ -732,8 +772,19 @@ class WebScraper:
             if not catalog_links:
                 catalog_links = [site["url"]]
             catalog_links = self._cap(catalog_links, self.max_catalogs)
+            all_catalog_count = len(catalog_links)
+            if self.shard_total > 1:
+                catalog_links = [url for url in catalog_links if self._in_shard(url)]
             total_catalogs = len(catalog_links)
-            print(f"[{site_name}] catalogs found: {total_catalogs}", flush=True)
+            shard_note = (
+                f" [shard {self.shard_index + 1}/{self.shard_total}]"
+                if self.shard_total > 1 else ""
+            )
+            print(
+                f"[{site_name}] catalogs found: {total_catalogs}"
+                f" (from {all_catalog_count}){shard_note}",
+                flush=True,
+            )
 
             for catalog_index, catalog_url in enumerate(catalog_links, start=1):
                 try:
@@ -754,6 +805,7 @@ class WebScraper:
                         image_urls, site, catalog_url, page_method, today,
                         records, stats, site_name,
                     )
+                    self._checkpoint(records, stats)
                 except Exception as exc:  # noqa: BLE001
                     stats["errors"].append(f"catalog {catalog_url}: {exc}")
         except KeyboardInterrupt:
@@ -768,6 +820,7 @@ class WebScraper:
                 stats["status"] = "INTERRUPTED"
             elif stats["errors"]:
                 stats["status"] = "DEGRADED"
+            self._checkpoint(records, stats)
             self.save_cache()
             print(
                 f"[{site_name}] done: status={stats['status']}, "

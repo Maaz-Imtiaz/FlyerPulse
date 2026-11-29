@@ -47,6 +47,7 @@ class CIExcelExporter:
                 "Run Session": session_label,
                 "Total Records": len(df),
                 "Site": item.get("site", ""),
+                "Shard": item.get("shard", "1/1"),
                 "Status": item.get("status", "OK"),
                 "Method": item.get("method", ""),
                 "Listing Pages": item.get("listing_pages", 0),
@@ -60,7 +61,7 @@ class CIExcelExporter:
         log_df = pd.DataFrame(
             log_rows,
             columns=[
-                "Run Session", "Total Records", "Site", "Status", "Method",
+                "Run Session", "Total Records", "Site", "Shard", "Status", "Method",
                 "Listing Pages", "Catalogs", "Images OCR'd", "Cached Images",
                 "Duplicate Skipped", "Records", "Errors",
             ],

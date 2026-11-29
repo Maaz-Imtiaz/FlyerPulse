@@ -23,9 +23,13 @@ permissions:
   contents: read
 
 jobs:
-  extract-and-email:
+  extract:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       SMTP_USER: ${{ secrets.SMTP_USER }}
       SMTP_PASS: ${{ secrets.SMTP_PASS }}
@@ -36,6 +40,8 @@ jobs:
       OCR_WORKERS: '4'
       FETCH_WORKERS: '8'
       SITE_WORKERS: '6'
+      SKIP_EMAIL_IN_PYTHON: '1'
+      SHARD_TOTAL: '4'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,29 +64,84 @@ jobs:
         uses: actions/cache@v4
         with:
           path: data/cache
-          key: flyerpulse-ocr-${{ github.run_id }}
+          key: flyerpulse-ocr-${{ github.run_id }}-s${{ matrix.shard }}
           restore-keys: |
             flyerpulse-ocr-
 
-      - name: Run extraction, generate Excel, and email it
+      - name: Run shard extraction
         run: |
+          SHARD_INDEX=$(( ${{ matrix.shard }} - 1 ))
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.mode }}" = "quick" ]; then
-            python run_ci.py
+            python run_ci.py --site-shard "$SHARD_INDEX" --shard-total "$SHARD_TOTAL"
           else
-            python run_ci.py --full
+            python run_ci.py --full --site-shard "$SHARD_INDEX" --shard-total "$SHARD_TOTAL"
           fi
 
-      - name: Upload Excel artifact
+      - name: Upload shard Excel artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: flyerpulse-excel
+          name: flyerpulse-shard-${{ matrix.shard }}
           path: data/processed/*.xlsx
           if-no-files-found: warn
 
-      - name: Send failure notification
-        if: failure()
+  merge-and-email:
+    needs: extract
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      MAIL_TO: ${{ secrets.MAIL_TO }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install Python dependencies
         run: |
-          python -m src.notifier \
-            --subject "FlyerPulse run FAILED" \
-            --body "The FlyerPulse scheduled run failed. Check the logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: flyerpulse-shard-*
+          path: data/shards
+          merge-multiple: true
+
+      - name: Merge shards into final Excel
+        if: always()
+        run: python merge_shards.py --input-dir data/shards --output data/processed/FlyerPulse_FINAL.xlsx
+
+      - name: Upload final Excel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flyerpulse-final-excel
+          path: data/processed/FlyerPulse_FINAL.xlsx
+          if-no-files-found: warn
+
+      - name: Email latest Excel (always)
+        if: always()
+        run: |
+          FILE=data/processed/FlyerPulse_FINAL.xlsx
+          if [ ! -f "$FILE" ]; then
+            FILE=$(ls -t data/shards/*.xlsx data/processed/*.xlsx 2>/dev/null | head -n 1)
+          fi
+          if [ -n "$FILE" ] && [ -f "$FILE" ]; then
+            python -m src.notifier \
+              --subject "FlyerPulse ${{ github.event_name }} - Excel attached (shards: ${{ needs.extract.result }})" \
+              --body "Attached is the best available FlyerPulse Excel from this run. Check the Run Log sheet for shard/site status." \
+              --attachment "$FILE"
+          else
+            python -m src.notifier \
+              --subject "FlyerPulse run FAILED - no Excel produced" \
+              --body "No Excel file was produced. Check logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
