@@ -35,6 +35,7 @@ jobs:
       SMTP_PASS: ${{ secrets.SMTP_PASS }}
       MAIL_TO: ${{ secrets.MAIL_TO }}
       MAIL_CC: ${{ secrets.MAIL_CC }}
+      MAIL_PRIMARY: ${{ secrets.MAIL_PRIMARY }}
       MAX_LISTING_PAGES: '100'
       MAX_CATALOGS: '3'
       MAX_PAGES_PER_CATALOG: '5'
@@ -97,6 +98,7 @@ jobs:
       SMTP_PASS: ${{ secrets.SMTP_PASS }}
       MAIL_TO: ${{ secrets.MAIL_TO }}
       MAIL_CC: ${{ secrets.MAIL_CC }}
+      MAIL_PRIMARY: ${{ secrets.MAIL_PRIMARY }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

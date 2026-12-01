@@ -24,11 +24,37 @@ def _split_addresses(value: str) -> list[str]:
     return [part.strip() for part in value.replace(";", ",").split(",") if part.strip()]
 
 
+def _dedupe_addresses(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for value in values:
+        key = value.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(value)
+    return unique
+
+
 def send_email(subject: str, body: str, attachment_path: Optional[Path] = None) -> None:
     user = _required_env("SMTP_USER")
     password = _required_env("SMTP_PASS")
-    recipients = _split_addresses(_required_env("MAIL_TO"))
-    cc_recipients = _split_addresses(os.environ.get("MAIL_CC", ""))
+    mail_to = _split_addresses(_required_env("MAIL_TO"))
+    primary = _split_addresses(os.environ.get("MAIL_PRIMARY", ""))
+
+    # MAIL_PRIMARY lets a report go to someone else while the owner stays on CC.
+    if primary:
+        recipients = primary
+        cc_recipients = mail_to + _split_addresses(os.environ.get("MAIL_CC", ""))
+    else:
+        recipients = mail_to
+        cc_recipients = _split_addresses(os.environ.get("MAIL_CC", ""))
+
+    recipients = _dedupe_addresses(recipients)
+    to_keys = {address.lower() for address in recipients}
+    cc_recipients = [
+        address for address in _dedupe_addresses(cc_recipients)
+        if address.lower() not in to_keys
+    ]
 
     msg = EmailMessage()
     msg["Subject"] = subject

@@ -15,6 +15,7 @@ jobs:
       SMTP_PASS: ${{ secrets.SMTP_PASS }}
       MAIL_TO: ${{ secrets.MAIL_TO }}
       MAIL_CC: ${{ secrets.MAIL_CC }}
+      MAIL_PRIMARY: ${{ secrets.MAIL_PRIMARY }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
