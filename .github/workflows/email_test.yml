@@ -64,7 +64,7 @@ jobs:
           ]
           path = Path("data/processed/FlyerPulse_TEST.xlsx")
           path.parent.mkdir(parents=True, exist_ok=True)
-          pd.DataFrame(rows)[CI_EXCEL_COLUMNS].to_excel(path, index=False)
+          pd.DataFrame(rows)[CI_EXCEL_COLUMNS].to_excel(path, sheet_name="Master Catalog", index=False)
           print(f"Sample workbook: {path}")
           PY
 

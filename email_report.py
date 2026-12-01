@@ -24,7 +24,9 @@ def main() -> None:
     if not path.exists():
         raise FileNotFoundError(path)
 
-    frame = pd.read_excel(path, sheet_name="Master Catalog", usecols=[0])
+    book = pd.ExcelFile(path)
+    sheet = "Master Catalog" if "Master Catalog" in book.sheet_names else book.sheet_names[0]
+    frame = pd.read_excel(path, sheet_name=sheet, usecols=[0])
     rows = len(frame)
 
     now = dt.datetime.now(GST)
