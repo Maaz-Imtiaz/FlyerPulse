@@ -44,7 +44,6 @@ CI_EXCEL_COLUMNS = [
     "Price",
     "Currency",
     "Promo Validity",
-    "Extraction Method",
     "Source Site",
     "Extracted At",
     "Emirates",

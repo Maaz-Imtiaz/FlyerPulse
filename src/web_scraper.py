@@ -279,15 +279,23 @@ class WebScraper:
             from playwright.sync_api import sync_playwright
 
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
-                page = browser.new_page(
-                    user_agent=self.session.headers["User-Agent"],
-                    locale="en-US",
+                browser = p.chromium.launch(
+                    headless=True, timeout=self.timeout * 1000
                 )
-                page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
-                page.wait_for_timeout(1500)
-                content = page.content()
-                browser.close()
+                try:
+                    page = browser.new_page(
+                        user_agent=self.session.headers["User-Agent"],
+                        locale="en-US",
+                    )
+                    page.goto(
+                        url,
+                        wait_until="domcontentloaded",
+                        timeout=self.timeout * 1000,
+                    )
+                    page.wait_for_timeout(1500)
+                    content = page.content()
+                finally:
+                    browser.close()
             if len(content.strip()) > 1000:
                 return content, "web_scraper_playwright"
         except Exception as exc:  # noqa: BLE001

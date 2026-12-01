@@ -12,9 +12,9 @@ import argparse
 import datetime as dt
 import json
 import os
+import queue
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -86,6 +86,12 @@ def main() -> None:
     parser.add_argument("--site-workers", type=int, default=None, help="Sites scraped in parallel")
     parser.add_argument("--site-shard", type=int, default=0, help="Zero-based shard index")
     parser.add_argument("--shard-total", type=int, default=1, help="Number of parallel catalog shards")
+    parser.add_argument(
+        "--site-timeout-minutes",
+        type=int,
+        default=None,
+        help="Hard timeout per site (prevents one hung site from blocking the run)",
+    )
     args = parser.parse_args()
 
     now_gst = dt.datetime.now(GST)
@@ -125,9 +131,15 @@ def main() -> None:
         else _int_env("SITE_WORKERS", 6)
     )
     site_workers = max(1, min(site_workers, len(sites) or 1))
+    site_timeout = (
+        (args.site_timeout_minutes * 60)
+        if args.site_timeout_minutes is not None
+        else _int_env("SITE_TIMEOUT_MINUTES", 75) * 60
+    )
     print(
         f"[main] parallel: sites={site_workers}, ocr_workers={ocr_workers}, "
-        f"fetch_workers={fetch_workers}, shard={shard_index + 1}/{shard_total}",
+        f"fetch_workers={fetch_workers}, shard={shard_index + 1}/{shard_total}, "
+        f"site_timeout_min={site_timeout // 60}",
         flush=True,
     )
 
@@ -186,42 +198,71 @@ def main() -> None:
     all_records: List[Dict[str, Any]] = []
     all_stats: List[Dict[str, Any]] = []
     interrupted = False
-    site_pool = ThreadPoolExecutor(max_workers=site_workers)
-    futures: Dict[Any, Dict[str, Any]] = {}
+    site_results: "queue.Queue[tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]]" = queue.Queue()
+    completed_sites: set[str] = set()
+    site_slots = threading.Semaphore(site_workers)
 
-    try:
-        for site in sites:
-            futures[site_pool.submit(scraper.scrape_site, site)] = site
-        for future in as_completed(futures):
-            site = futures[future]
+    def run_site(site: Dict[str, Any]) -> None:
+        name = str(site.get("name") or site.get("site_id") or "site")
+        with site_slots:
             try:
-                records, stats = future.result()
-            except KeyboardInterrupt:  # pragma: no cover - safety net
-                interrupted = True
-                records, stats = [], {
-                    "site": site.get("name"),
-                    "status": "INTERRUPTED",
-                    "errors": ["interrupted by user"],
-                }
+                records, stats = scraper.scrape_site(site)
             except Exception as exc:  # noqa: BLE001
                 records, stats = [], {
-                    "site": site.get("name"),
+                    "site": name,
                     "status": "FAILED",
                     "errors": [str(exc)],
                 }
+        site_results.put((site, records, stats))
+
+    # Daemon workers + polling: one stuck site can never block the whole run.
+    for site in sites:
+        threading.Thread(target=run_site, args=(site,), daemon=True).start()
+
+    deadline = time.monotonic() + site_timeout
+    remaining = len(sites)
+    try:
+        while remaining > 0:
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                break
+            try:
+                site, records, stats = site_results.get(timeout=min(2.0, wait))
+            except queue.Empty:
+                continue
+
+            name = str(site.get("name"))
+            completed_sites.add(name)
             all_records.extend(records)
             all_stats.append(stats)
-            update_site(str(site.get("name")), records, stats)
+            update_site(name, records, stats)
             write_checkpoint(force=True)
+            remaining -= 1
             if stats.get("status") == "INTERRUPTED":
                 interrupted = True
+
+        if remaining > 0:
+            print(
+                f"[main] site timeout after {site_timeout // 60} min; "
+                f"finalising with {remaining} site(s) unfinished",
+                flush=True,
+            )
+            for site in sites:
+                name = str(site.get("name"))
+                if name in completed_sites:
+                    continue
+                stats = {
+                    "site": name,
+                    "status": "TIMEOUT",
+                    "errors": [f"site exceeded {site_timeout // 60} min hard limit"],
+                }
+                all_stats.append(stats)
+                update_site(name, [], stats)
+            write_checkpoint(force=True)
     except KeyboardInterrupt:  # pragma: no cover - main-thread Ctrl+C
         interrupted = True
-        print("[main] interrupted; cancelling remaining sites", flush=True)
-        for future in futures:
-            future.cancel()
+        print("[main] interrupted; finalising partial results", flush=True)
     finally:
-        site_pool.shutdown(wait=False, cancel_futures=True)
         scraper.save_cache()
         scraper.close()
 

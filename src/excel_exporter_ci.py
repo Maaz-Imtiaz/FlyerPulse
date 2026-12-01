@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -19,11 +20,45 @@ class CIExcelExporter:
         self.columns = list(columns or CI_EXCEL_COLUMNS)
 
     @staticmethod
-    def _dedupe(df: pd.DataFrame) -> pd.DataFrame:
-        subset = [c for c in ("Source Site", "Product Name", "Price", "Link") if c in df.columns]
-        if subset and not df.empty:
-            return df.drop_duplicates(subset=subset, keep="first").reset_index(drop=True)
-        return df
+    def _normalise_text(value: Any) -> str:
+        text = "" if pd.isna(value) else str(value)
+        text = re.sub(r"[^0-9A-Za-z]+", " ", text.lower())
+        return " ".join(text.split())
+
+    @classmethod
+    def _normalise_price(cls, value: Any) -> str:
+        text = "" if pd.isna(value) else str(value)
+        numbers = re.findall(r"\d+(?:[.,]\d+)?", text)
+        if not numbers:
+            return ""
+        try:
+            return f"{float(numbers[0].replace(',', '.')):.2f}"
+        except ValueError:
+            return cls._normalise_text(text)
+
+    @classmethod
+    def _dedupe(cls, df: pd.DataFrame) -> pd.DataFrame:
+        """One row per unique product, even when the same product appears on two sites."""
+        if df.empty:
+            return df
+
+        required = ("Product Name", "Pack Size / Unit", "Price", "Currency")
+        if not all(col in df.columns for col in required):
+            return df.drop_duplicates(keep="first").reset_index(drop=True)
+
+        work = df.copy()
+        work["_product_key"] = (
+            work["Product Name"].map(cls._normalise_text)
+            + "|"
+            + work["Pack Size / Unit"].map(cls._normalise_text)
+            + "|"
+            + work["Price"].map(cls._normalise_price)
+            + "|"
+            + work["Currency"].map(cls._normalise_text)
+        )
+        work = work.drop_duplicates(subset=["_product_key"], keep="first")
+        work = work.drop(columns=["_product_key"])
+        return work.reset_index(drop=True)
 
     def export(
         self,
@@ -41,35 +76,12 @@ class CIExcelExporter:
                 df[col] = ""
         df = self._dedupe(df[self.columns])
 
-        log_rows = []
-        for item in stats:
-            log_rows.append({
-                "Run Session": session_label,
-                "Total Records": len(df),
-                "Site": item.get("site", ""),
-                "Shard": item.get("shard", "1/1"),
-                "Status": item.get("status", "OK"),
-                "Method": item.get("method", ""),
-                "Listing Pages": item.get("listing_pages", 0),
-                "Catalogs": item.get("catalogs", 0),
-                "Images OCR'd": item.get("images", 0),
-                "Cached Images": item.get("cached_images", 0),
-                "Duplicate Skipped": item.get("duplicate_images", 0),
-                "Records": item.get("records", 0),
-                "Errors": " | ".join(str(e) for e in item.get("errors", []))[:800],
-            })
-        log_df = pd.DataFrame(
-            log_rows,
-            columns=[
-                "Run Session", "Total Records", "Site", "Shard", "Status", "Method",
-                "Listing Pages", "Catalogs", "Images OCR'd", "Cached Images",
-                "Duplicate Skipped", "Records", "Errors",
-            ],
-        )
+        # Status stats are still collected for progress logs, but the delivered
+        # workbook intentionally contains only the clean Master Catalog sheet.
+        _ = (stats, session_label)
 
         with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
             df.to_excel(writer, sheet_name="Master Catalog", index=False)
-            log_df.to_excel(writer, sheet_name="Run Log", index=False)
 
         try:
             self._style(output_path)

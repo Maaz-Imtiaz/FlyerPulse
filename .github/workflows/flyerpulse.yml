@@ -40,6 +40,7 @@ jobs:
       OCR_WORKERS: '4'
       FETCH_WORKERS: '8'
       SITE_WORKERS: '6'
+      SITE_TIMEOUT_MINUTES: '75'
       SKIP_EMAIL_IN_PYTHON: '1'
       SHARD_TOTAL: '4'
     steps:
@@ -128,7 +129,7 @@ jobs:
           path: data/processed/FlyerPulse_FINAL.xlsx
           if-no-files-found: warn
 
-      - name: Email latest Excel (always)
+      - name: Email final Excel (always)
         if: always()
         run: |
           FILE=data/processed/FlyerPulse_FINAL.xlsx
@@ -136,12 +137,9 @@ jobs:
             FILE=$(ls -t data/shards/*.xlsx data/processed/*.xlsx 2>/dev/null | head -n 1)
           fi
           if [ -n "$FILE" ] && [ -f "$FILE" ]; then
-            python -m src.notifier \
-              --subject "FlyerPulse ${{ github.event_name }} - Excel attached (shards: ${{ needs.extract.result }})" \
-              --body "Attached is the best available FlyerPulse Excel from this run. Check the Run Log sheet for shard/site status." \
-              --attachment "$FILE"
+            python email_report.py --excel "$FILE"
           else
             python -m src.notifier \
-              --subject "FlyerPulse run FAILED - no Excel produced" \
+              --subject "FlyerPulse - no Excel produced" \
               --body "No Excel file was produced. Check logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           fi

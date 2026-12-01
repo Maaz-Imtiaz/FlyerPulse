@@ -62,7 +62,7 @@ Add these under **Settings → Secrets and variables → Actions**:
 5. Expired records are eliminated. Records with no expiry are kept and marked.
 6. OCR results are cached in `data/cache/ocr_cache.json` so a rerun does not repeat expensive work.
 7. `src/excel_exporter_ci.py` writes a fresh workbook.
-8. The workbook is uploaded as an artifact and emailed via `src/notifier.py`.
+8. The workbook is uploaded as an artifact and emailed via `email_report.py` using the clean summary template in `src/email_template.py`.
 
 No publication PDF is downloaded or archived.
 
@@ -104,6 +104,10 @@ Every catalog belongs to exactly one shard, so there is no overlap and no missin
 
 ONNX Runtime is capped to one BLAS/OMP thread per OCR process (`OCR_THREADS=1`), and the OCR cache is saved every 10 new images. Both changes are lossless.
 
+Each site has a hard 75-minute timeout (`SITE_TIMEOUT_MINUTES`). Sites run as daemon threads and the main loop **polls a result queue** every 2 seconds, so a hung site is marked `TIMEOUT` while the remaining sites still finish. Playwright browser launch is also bounded by the same request timeout.
+
+The final workbook contains **unique offers only**: rows are normalised by product name, pack size, price and currency before de-duplication, so the same offer found on two different sites appears once. It has a single sheet, `Master Catalog`; there is no `Run Log` sheet. Exact column order is unchanged.
+
 ## Exact output columns
 
 ```text
@@ -113,7 +117,6 @@ Pack Size / Unit
 Price
 Currency
 Promo Validity
-Extraction Method
 Source Site
 Extracted At
 Emirates
