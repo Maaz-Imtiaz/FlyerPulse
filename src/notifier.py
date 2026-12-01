@@ -19,15 +19,23 @@ def _required_env(name: str) -> str:
     return value
 
 
+def _split_addresses(value: str) -> list[str]:
+    """Accept comma- or semicolon-separated addresses."""
+    return [part.strip() for part in value.replace(";", ",").split(",") if part.strip()]
+
+
 def send_email(subject: str, body: str, attachment_path: Optional[Path] = None) -> None:
     user = _required_env("SMTP_USER")
     password = _required_env("SMTP_PASS")
-    recipient = _required_env("MAIL_TO")
+    recipients = _split_addresses(_required_env("MAIL_TO"))
+    cc_recipients = _split_addresses(os.environ.get("MAIL_CC", ""))
 
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = user
-    msg["To"] = recipient
+    msg["To"] = ", ".join(recipients)
+    if cc_recipients:
+        msg["Cc"] = ", ".join(cc_recipients)
     msg.set_content(body)
 
     if attachment_path:

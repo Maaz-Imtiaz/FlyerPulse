@@ -51,7 +51,8 @@ Add these under **Settings → Secrets and variables → Actions**:
 |---|---|
 | `SMTP_USER` | Gmail address |
 | `SMTP_PASS` | Gmail App Password |
-| `MAIL_TO` | Recipient email address |
+| `MAIL_TO` | Main recipient email address (comma-separated for multiple) |
+| `MAIL_CC` | Optional extra recipient(s), comma-separated |
 
 ## Flow
 
