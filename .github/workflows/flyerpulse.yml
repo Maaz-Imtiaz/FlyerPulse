@@ -85,7 +85,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: flyerpulse-shard-${{ matrix.shard }}
-          path: data/processed/*.xlsx
+          path: |
+            data/processed/*.xlsx
+            data/processed/*.json
           if-no-files-found: warn
 
   merge-and-email:

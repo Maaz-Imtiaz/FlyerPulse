@@ -283,6 +283,31 @@ def main() -> None:
         effective_mode, rows_written, interrupted,
     )
     print(summary, flush=True)
+
+    stats_path = output_path.with_name(output_path.stem + "_SITE_STATS.json")
+    try:
+        stats_path.write_text(
+            json.dumps(
+                {
+                    "generated_at": now_gst.isoformat(),
+                    "session_label": session_label,
+                    "mode": effective_mode,
+                    "shard": f"{shard_index + 1}/{shard_total}",
+                    "records": len(all_records),
+                    "rows_written": rows_written,
+                    "interrupted": interrupted,
+                    "sites": all_stats,
+                },
+                indent=2,
+                ensure_ascii=False,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
+        print(f"[stats] {stats_path.name}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] Could not write site stats: {exc}", flush=True)
+
     print(
         "SUMMARY_JSON=" + json.dumps({
             "records": len(all_records),

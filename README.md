@@ -65,6 +65,7 @@ Add these under **Settings → Secrets and variables → Actions**:
 6. OCR results are cached in `data/cache/ocr_cache.json` so a rerun does not repeat expensive work.
 7. `src/excel_exporter_ci.py` writes a fresh workbook.
 8. The workbook is uploaded as an artifact and emailed via `email_report.py` using the clean summary template in `src/email_template.py`.
+9. The email includes website coverage plus the reason for any skipped, timed-out, or degraded site. Each shard writes a `*_SITE_STATS.json` sidecar for this summary.
 
 No publication PDF is downloaded or archived.
 
